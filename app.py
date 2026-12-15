@@ -9,6 +9,13 @@ import streamlit as st
 import graph
 import tools
 
+import streamlit as st
+
+api_key = st.text_input(
+    "Enter Groq API Key",
+    type="password"
+)
+
 st.set_page_config(page_title="Agentic AI Data Analyst", layout="wide")
 st.title("Agentic AI Data Analyst")
 st.caption("Supervisor -> SQL Analyst -> Python Analyst -> Report Analyst (LangGraph + Groq)")
