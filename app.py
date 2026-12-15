@@ -166,16 +166,19 @@ if st.button(
         f"trace_{run_id}.jsonl"
     )
 
-    with st.spinner("Supervisor Agent is planning..."):
+    try:
+        with st.spinner("Supervisor Agent is planning..."):
 
-        st.session_state.plan_state = graph.make_plan(
-            question,
-            db_path,
-            out_dir,
-            trace
-        )
+            st.session_state.plan_state = graph.make_plan(
+                question,
+                db_path,
+                out_dir,
+                trace
+            )
 
-    st.session_state.pop("result", None)
+        st.session_state.pop("result", None)
+    except Exception as e:  # noqa: BLE001
+        st.error(f"Planning stopped: {e}")
 
 
 # --------------------------------------------------
@@ -221,11 +224,14 @@ if ps:
             }
         }
 
-        with st.spinner("AI Agents are working..."):
+        try:
+            with st.spinner("AI Agents are working..."):
 
-            st.session_state.result = graph.run_analysis(
-                approved
-            )
+                st.session_state.result = graph.run_analysis(
+                    approved
+                )
+        except Exception as e:  # noqa: BLE001
+            st.error(f"Analysis stopped: {e}")
 
 
 # --------------------------------------------------

@@ -47,6 +47,19 @@ class State(TypedDict, total=False):
 
 # ---------------------------------------------------------------- LLM + logging
 _llm = None
+MAX_LLM_TRIES = 5
+
+
+def _retry_wait(err, attempt: int) -> float:
+    """Seconds to wait after a 429: use Groq's retry-after header or message, else back off."""
+    try:
+        return min(float(err.response.headers["retry-after"]) + 1, 65)
+    except Exception:  # noqa: BLE001
+        pass
+    m = re.search(r"try again in (?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?", str(err))
+    if m and (m.group(1) or m.group(2)):
+        return min(int(m.group(1) or 0) * 60 + float(m.group(2) or 0) + 1, 65)
+    return min(5 * attempt, 30)
 
 
 def ask(role: str, system: str, user: str) -> str:
@@ -55,8 +68,25 @@ def ask(role: str, system: str, user: str) -> str:
     if _llm is None:
         from langchain_groq import ChatGroq
 
-        _llm = ChatGroq(model=MODEL, temperature=0)
-    return _llm.invoke([("system", system), ("human", user)]).content
+        _llm = ChatGroq(model=MODEL, temperature=0, max_retries=0)  # retries handled below
+    for attempt in range(1, MAX_LLM_TRIES + 1):
+        try:
+            return _llm.invoke([("system", system), ("human", user)]).content
+        except Exception as e:  # noqa: BLE001
+            if type(e).__name__ != "RateLimitError":
+                raise
+            if "per day" in str(e).lower():
+                raise RuntimeError(
+                    "Groq daily token limit reached. Try again later or use another model."
+                ) from e
+            if attempt == MAX_LLM_TRIES:
+                raise RuntimeError(
+                    "Groq per-minute token limit still hit after several waits. "
+                    "Wait a minute and try again."
+                ) from e
+            wait = _retry_wait(e, attempt)
+            print(f"[rate limit] {role}: waiting {wait:.0f}s (try {attempt}/{MAX_LLM_TRIES})")
+            time.sleep(wait)
 
 
 def log(state: State, agent: str, event: str, **data):
@@ -91,7 +121,7 @@ def supervisor(state: State) -> State:
     system = (
         "You are the Supervisor of a data analysis team. Given a business question and "
         "a database schema, write a short analysis plan. Reply with JSON only: "
-        '{"sql_tasks": ["<=4 short, specific data-retrieval tasks"], '
+        '{"sql_tasks": ["<=4 short data-retrieval tasks, in plain English, NOT SQL"], '
         '"python_task": "one statistical calculation or chart to produce"}'
     )
     raw = ask("supervisor", system, f"Schema:\n{state['schema']}\n\nQuestion: {state['question']}")
@@ -134,7 +164,9 @@ def sql_analyst(state: State) -> State:
     "For date filtering, compare order_date directly using ISO dates "
     "such as '2016-12-01' and '2017-02-01'. "
     "Never convert dates using substr(), split(), or MM-DD-YYYY assumptions. "
-    "Never invent dates or month values."
+    "Never invent dates or month values. "
+    "The table has no order ID: each row is one order line item, so COUNT(*) counts "
+    "line items, not orders; name such a column line_items."
 )
     user = f"Schema:\n{state['schema']}\n\nTask: {task}"
     if state.get("sql_error"):
@@ -281,31 +313,32 @@ def route_python(state: State) -> str:
     return "python_analyst" if state.get("py_error") else "report_analyst"
 
 
-NUM = re.compile(r"\d[\d,]*\.?\d*")
+EV_NUM = re.compile(r"-?\d+(?:\.\d+)?")  # evidence: commas are CSV separators
+REPORT_NUM = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?")  # report: 96,999.04 allowed
 
 
-def _floats(text: str):
-    out = []
-    for tok in NUM.findall(text):
-        try:
-            out.append(float(tok.replace(",", "")))
-        except ValueError:
-            pass
-    return out
+def _close(f: float, e: float) -> bool:
+    return abs(f - e) <= max(0.001 * abs(e), 0.051)
 
 
 def ungrounded_numbers(report: str, evidence: str):
-    """Heuristic: numbers in the report with no match (within 0.5%) in the evidence."""
-    ev = _floats(evidence)
+    """Heuristic: report numbers that are neither in the evidence nor a simple
+    difference / percent change / share computed from two evidence numbers."""
+    ev = sorted({abs(float(t)) for t in EV_NUM.findall(evidence)})[:400]
+    derived = []
+    for i, a in enumerate(ev):
+        for b in ev[i + 1:]:
+            derived.append(b - a)  # difference
+            if a:
+                derived.append((b - a) / a * 100)  # percent change
+            derived.append(a / b * 100 if b else 0)  # share of total (%)
+            derived.append((b - a) / b * 100 if b else 0)  # drop vs the larger value (%)
     bad = []
-    for tok in NUM.findall(report):
+    for tok in REPORT_NUM.findall(report):
         if "." not in tok and len(tok.replace(",", "")) < 3:
             continue  # skip small integers and list numbering
-        try:
-            f = float(tok.replace(",", ""))
-        except ValueError:
-            continue
-        if not any(abs(f - e) <= 0.005 * max(abs(e), 1) for e in ev):
+        f = float(tok.replace(",", ""))
+        if not any(_close(f, e) for e in ev) and not any(_close(f, d) for d in derived):
             bad.append(tok)
     return sorted(set(bad))
 
@@ -322,7 +355,7 @@ def report_analyst(state: State) -> State:
         "cannot explain something, say so instead of guessing."
     )
     report = ask("report_analyst", system, f"Question: {state['question']}\n\nEvidence:\n{evidence}")
-    warnings = []
+    warnings = ungrounded_numbers(report, evidence)
     log(state, "report_analyst", "report", report=report, ungrounded_numbers=warnings)
     return {"report": report, "warnings": warnings}
 
